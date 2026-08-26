@@ -13,7 +13,7 @@ var OWNER_PIN = "0000"; // ← ここをあなたの暗証番号（6桁以上推
 
 // 各シートの列（さわらなくてOK）
 var SHEETS = {
-  shifts:   ["date", "staffId", "start", "end", "break", "off", "status"],
+  shifts:   ["date", "staffId", "start", "end", "break", "off", "status", "updatedAt"],
   staff:    ["id", "name", "role", "wage", "worker", "owner"],
   notes:    ["monthKey", "staffId", "text"],
   settings: ["key", "value"]
@@ -83,6 +83,16 @@ function ensureSheets() {
     }
     if (sh.getLastRow() === 0) sh.getRange(1, 1, 1, SHEETS[name].length).setValues([SHEETS[name]]);
   });
+  // 既存の shifts シートに updatedAt 列（版番号）が無ければ追加する（後方互換の移行）。
+  // 版番号は「その行が最後に更新された時刻」。古い命令が新しい行を壊さないための照合に使う。
+  var shSh0 = s.getSheetByName("shifts");
+  if (shSh0 && shSh0.getLastRow() > 0) {
+    var lastCol = shSh0.getLastColumn();
+    var hdr0 = shSh0.getRange(1, 1, 1, lastCol).getValues()[0];
+    if (hdr0.indexOf("updatedAt") === -1) {
+      shSh0.getRange(1, lastCol + 1).setNumberFormat("@").setValue("updatedAt");
+    }
+  }
   var setSh = s.getSheetByName("settings");
   if (setSh.getLastRow() < 2) {
     appendRowText(setSh, ["closingDay", "end"]);
@@ -117,7 +127,8 @@ function loadData() {
     if (!shifts[d]) shifts[d] = {};
     shifts[d][r.staffId] = {
       start: String(r.start), end: String(r.end),
-      break: Number(r.break) || 0, off: bool(r.off), status: String(r.status)
+      break: Number(r.break) || 0, off: bool(r.off), status: String(r.status),
+      updatedAt: String(r.updatedAt || "")   // 版番号（アプリ側が保存/削除時に照合に使う）
     };
   });
   var staff = sheetRows("staff").map(function (r) {
@@ -149,21 +160,40 @@ function findRow(name, match) {
   return -1;
 }
 
+// 版番号(updatedAt)による安全な保存：
+//  - req.base = アプリが「編集する前に見ていた版番号」。
+//  - サーバーの現在の版番号が req.base と違う（＝誰かが後から変えた）なら、古い命令とみなして拒否({stale:true})。
+//  - これで「古い命令が後から新しい状態を壊す」事故を防ぐ。base が空（新規追加や旧データ）なら照合しない。
 function saveShift(req) {
   var sh = ss().getSheetByName("shifts");
   var rec = req.rec || {};
-  var values = [String(req.date), String(req.staffId), String(rec.start || ""), String(rec.end || ""),
-                String(rec.break || 0), rec.off ? "true" : "false", String(rec.status || "requested")];
+  var head = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0];
+  var uCol = head.indexOf("updatedAt");            // 版番号の列（0始まり）。-1なら旧シート
+  var now = String((new Date()).getTime());        // 新しい版番号＝現在時刻(ミリ秒)
   var row = findRow("shifts", { date: req.date, staffId: req.staffId });
+  if (row > 0 && uCol >= 0 && req.base !== undefined && req.base !== null && String(req.base) !== "") {
+    var cur = String(sh.getRange(row, uCol + 1).getValue() || "");
+    if (cur !== "" && cur !== String(req.base)) return { ok: false, stale: true };  // 古い命令→拒否
+  }
+  var values = [String(req.date), String(req.staffId), String(rec.start || ""), String(rec.end || ""),
+                String(rec.break || 0), rec.off ? "true" : "false", String(rec.status || "requested"), now];
   if (row > 0) sh.getRange(row, 1, 1, values.length).setValues([values]);
   else appendRowText(sh, values);
-  return { ok: true };
+  return { ok: true, updatedAt: now };
 }
 
 function deleteShift(req) {
   var sh = ss().getSheetByName("shifts");
   var row = findRow("shifts", { date: req.date, staffId: req.staffId });
-  if (row > 0) sh.deleteRow(row);
+  if (row > 0) {
+    var head = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0];
+    var uCol = head.indexOf("updatedAt");
+    if (uCol >= 0 && req.base !== undefined && req.base !== null && String(req.base) !== "") {
+      var cur = String(sh.getRange(row, uCol + 1).getValue() || "");
+      if (cur !== "" && cur !== String(req.base)) return { ok: false, stale: true };  // 削除指示後に作り直された新しい行→消さない
+    }
+    sh.deleteRow(row);
+  }
   return { ok: true };
 }
 
