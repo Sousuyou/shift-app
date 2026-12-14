@@ -14,7 +14,7 @@ var OWNER_PIN = "0000"; // ← ここをあなたの暗証番号（6桁以上推
 // 各シートの列（さわらなくてOK）
 var SHEETS = {
   shifts:   ["date", "staffId", "start", "end", "break", "off", "status", "updatedAt"],
-  staff:    ["id", "name", "role", "wage", "worker", "owner"],
+  staff:    ["id", "name", "role", "wage", "worker", "owner", "tax"],   // tax＝源泉の区分（"乙欄"／"引かない"／空＝未設定）
   notes:    ["monthKey", "staffId", "text"],
   settings: ["key", "value"]
 };
@@ -255,26 +255,43 @@ function checkPin(pin) {
   return { ok: false, error: "PINが違います" };
 }
 
-// 給料：PINが合っているときだけ、時給の一覧を返す
+// 源泉の区分をそろえる。"乙欄"（副業）か"引かない"。それ以外（空・列なし）は""＝未設定。
+// シートを手で直したときの書き方のゆれ（乙・なし など）も受け付ける。
+function normTax(v) {
+  v = String(v == null ? "" : v).trim();
+  if (v === "乙欄" || v === "乙" || v === "otsu") return "乙欄";
+  if (v === "引かない" || v === "なし" || v === "none") return "引かない";
+  return "";
+}
+
+// 給料：PINが合っているときだけ、時給と源泉の区分の一覧を返す
+// （源泉の区分も給料と同じ扱い。load には入れない＝スタッフ端末には届かない）
 function salary(req) {
   var c = checkPin(req.pin);
   if (!c.ok) return c;
-  var wages = {};
-  sheetRows("staff").forEach(function (r) { wages[String(r.id)] = Number(r.wage) || 0; });
-  return { ok: true, wages: wages };
+  var wages = {}, taxes = {};
+  sheetRows("staff").forEach(function (r) {
+    wages[String(r.id)] = Number(r.wage) || 0;
+    taxes[String(r.id)] = normTax(r.tax);   // tax 列がまだ無いシートでは全員 ""（未設定）
+  });
+  return { ok: true, wages: wages, taxes: taxes };
 }
 
 // メンバー編集：PINが合っているときだけ、スタッフ一覧を丸ごと保存
 function saveStaff(req) {
   var c = checkPin(req.pin);
   if (!c.ok) return c;
+  // 源泉の区分(tax)を送ってこない古いアプリから保存されても区分が消えないよう、消す前に今の値を控える
+  var prevTax = {};
+  sheetRows("staff").forEach(function (r) { prevTax[String(r.id)] = normTax(r.tax); });
   var sh = ss().getSheetByName("staff");
   sh.clearContents();
   sh.getRange(1, 1, sh.getMaxRows(), SHEETS.staff.length).setNumberFormat("@");
   sh.getRange(1, 1, 1, SHEETS.staff.length).setValues([SHEETS.staff]);
   (req.staff || []).forEach(function (p) {
+    var tax = (p.tax === undefined || p.tax === null) ? (prevTax[String(p.id)] || "") : normTax(p.tax);
     appendRowText(sh, [String(p.id), String(p.name), String(p.role),
-                       String(Number(p.wage) || 0), p.worker !== false ? "true" : "false", p.owner ? "true" : "false"]);
+                       String(Number(p.wage) || 0), p.worker !== false ? "true" : "false", p.owner ? "true" : "false", tax]);
   });
   return { ok: true };
 }
